@@ -14,7 +14,7 @@ from flaskr.util.datetime import now_utc, to_naive_utc, to_utc_iso
 from flaskr.util.uuid import generate_id
 from redis.exceptions import LockError
 
-from .checkout import has_pending_stripe_upgrade
+from .checkout import has_pending_stripe_upgrade, subscription_checkout_lock_key
 from .consts import (
     BILLING_ORDER_STATUS_PAID,
     BILLING_ORDER_TYPE_SUBSCRIPTION_RENEWAL,
@@ -225,7 +225,7 @@ def grant_manual_plan_to_user(
         # Different requests for this account must not claim the same cycle,
         # even when the first request has yet to create a subscription.
         grant_lock = redis.lock(
-            f"billing:manual-plan-grant:{normalized_user_bid}",
+            subscription_checkout_lock_key(app, normalized_user_bid),
             timeout=30,
             blocking_timeout=5,
         )

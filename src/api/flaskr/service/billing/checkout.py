@@ -463,7 +463,8 @@ def _expire_pending_billing_order_if_due(
     return True
 
 
-def _build_subscription_checkout_lock_key(app: Flask, creator_bid: str) -> str:
+def subscription_checkout_lock_key(app: Flask, creator_bid: str) -> str:
+    """Serialize interactive checkout and operator grant requests per account."""
     prefix = str(app.config.get("REDIS_KEY_PREFIX", "ai-shifu") or "ai-shifu").rstrip(
         ":"
     )
@@ -474,7 +475,7 @@ def _build_subscription_checkout_lock_key(app: Flask, creator_bid: str) -> str:
 def _subscription_checkout_lock(app: Flask, creator_bid: str) -> Iterator[None]:
     """Serialize subscription checkout per creator to avoid duplicate pending orders without taking row locks on the pending-order query itself."""
     lock = cache_provider.cache.lock(
-        _build_subscription_checkout_lock_key(app, creator_bid),
+        subscription_checkout_lock_key(app, creator_bid),
         timeout=30,
         blocking_timeout=10,
     )
@@ -1205,6 +1206,18 @@ def _load_billing_order_by_bid(bill_order_bid: str) -> BillingOrder | None:
     )
 
 
+def _stripe_upgrade_conflicts_with_grant(order: BillingOrder) -> bool:
+    if (
+        order.payment_provider != "stripe"
+        or order.order_type != BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE
+    ):
+        return False
+    subscription = _load_subscription_by_bid(order.subscription_bid)
+    if subscription is not None:
+        _lock_subscription_for_checkout(subscription)
+    return has_reserved_operator_plan(order.subscription_bid)
+
+
 def _load_reopen_targets(
     bill_order_bid: str, product_bid: str
 ) -> tuple[BillingOrder, BillingProduct]:
@@ -1215,11 +1228,7 @@ def _load_reopen_targets(
     # of the reopen flow; a settled order must not be reopened.
     if int(order.status or 0) != BILLING_ORDER_STATUS_PENDING:
         raise_error("server.order.orderStatusError")
-    if (
-        order.payment_provider == "stripe"
-        and order.order_type == BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE
-        and has_reserved_operator_plan(order.subscription_bid)
-    ):
+    if _stripe_upgrade_conflicts_with_grant(order):
         raise_error("server.billing.stripeUpgradePendingGrant")
     product = _load_billing_product_by_bid(product_bid)
     if product is None:
@@ -2535,10 +2544,16 @@ def _run_provider_checkout(
         order = _load_billing_order_by_bid(request.bill_order_bid)
         if order is None:
             raise_error("server.order.orderNotFound")
-        if int(order.status or 0) == BILLING_ORDER_STATUS_PENDING:
+        # The account lock can expire during provider I/O. Recheck under
+        # the grant's database lock before exposing a payable Stripe URL.
+        conflicts_with_grant = _stripe_upgrade_conflicts_with_grant(order)
+        if (
+            not conflicts_with_grant
+            and int(order.status or 0) == BILLING_ORDER_STATUS_PENDING
+        ):
             return _persist_provider_checkout(order, result, request)
 
-        # A callback settled the order while the charge was being created.
+        # A callback or a conflicting reservation won the race.
         # Keep the raw snapshot so the new charge stays reconcilable, but
         # never point a settled order at it. The snapshot is written here and
         # committed by this block; the error is raised only afterwards, so it
@@ -2554,6 +2569,14 @@ def _run_provider_checkout(
             ],
         )
         settled_status = int(order.status or 0)
+
+    if conflicts_with_grant:
+        _reconcile_stored_stripe_checkout_before_replacement(
+            app,
+            bill_order_bid=request.bill_order_bid,
+            checkout_session_id=result.checkout_session_id or result.provider_reference,
+        )
+        raise_error("server.billing.stripeUpgradePendingGrant")
 
     app.logger.warning(
         "Billing order %s left status %s while its %s charge %s was being "
