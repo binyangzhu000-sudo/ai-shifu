@@ -14,7 +14,11 @@ from flaskr.util.datetime import now_utc, to_naive_utc, to_utc_iso
 from flaskr.util.uuid import generate_id
 from redis.exceptions import LockError
 
-from .checkout import has_pending_stripe_upgrade, subscription_checkout_lock_key
+from .checkout import (
+    confirmed_expired_upgrade_sessions,
+    has_pending_stripe_upgrade,
+    subscription_checkout_lock_key,
+)
 from .consts import (
     BILLING_ORDER_STATUS_PAID,
     BILLING_ORDER_TYPE_SUBSCRIPTION_RENEWAL,
@@ -233,8 +237,13 @@ def grant_manual_plan_to_user(
             raise_error("server.billing.manualPlanGrantBusy")
 
         try:
-            # One unit of work under the account lock; the staged credit
-            # notifications are enqueued by uow.on_commit once it commits.
+            # Local expiry can precede a payment webhook. Verify stale sessions
+            # outside the write transaction, then recheck the IDs under lock.
+            confirmed_expired = (
+                confirmed_expired_upgrade_sessions(app, normalized_user_bid)
+                if effective_mode == "after_current"
+                else set()
+            )
             with unit_of_work():
                 existing_order = _load_existing_manual_grant_order(
                     user_bid=normalized_user_bid,
@@ -306,7 +315,9 @@ def grant_manual_plan_to_user(
                         if deferred_start_at is None or deferred_start_at <= granted_at:
                             raise_error("server.billing.manualPlanGrantBusy")
                         if has_pending_stripe_upgrade(
-                            existing_subscription.subscription_bid, as_of=granted_at
+                            existing_subscription.subscription_bid,
+                            as_of=granted_at,
+                            confirmed_expired=confirmed_expired,
                         ):
                             raise_error("server.billing.subscriptionCheckoutBusy")
                         start_at = deferred_start_at
