@@ -72,6 +72,7 @@ from .models import (
     CreditWalletBucket,
 )
 from .payment_policy import MANUAL_PAYMENT_PROVIDERS, is_manual_payment_provider
+from .plan_grant_schedule import is_operator_plan_renewal, reschedule_reserved_plans
 from .preorders import (
     PREORDER_STATE_ABSORBED_BY_UPGRADE,
     PREORDER_STATE_PENDING_EFFECTIVE,
@@ -773,6 +774,7 @@ def _should_defer_subscription_renewal_activation(
         or _is_preorder_order(order)
         or _is_referral_invitation_renewal(order)
         or _is_deferred_compensation_bonus_renewal(order)
+        or is_operator_plan_renewal(order)
     )
 
 
@@ -941,6 +943,10 @@ def _activate_subscription_for_paid_order(
     ):
         if _is_preorder_order(order):
             _mark_subscription_preorder_pending(subscription, order)
+            if effective_to is not None:
+                reschedule_reserved_plans(
+                    subscription, boundary=effective_to, source_order=order
+                )
         _sync_subscription_lifecycle_events(app, subscription)
         db.session.add(subscription)
         return False
@@ -965,6 +971,9 @@ def _activate_subscription_for_paid_order(
                     _expire_credit_bucket_balance_for_transition
                 ),
             )
+        if is_operator_plan_renewal(order):
+            # A stale plan-change hint must not override the granted product.
+            subscription.next_product_bid = ""
         _apply_paid_subscription_cycle_state(
             subscription,
             creator_bid=order.creator_bid,
@@ -973,6 +982,12 @@ def _activate_subscription_for_paid_order(
             effective_from=effective_from,
             effective_to=effective_to,
         )
+        if order.order_type == BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE and effective_to:
+            reschedule_reserved_plans(
+                subscription,
+                boundary=effective_to,
+                source_order=order,
+            )
         if is_manual_payment_provider(order.payment_provider):
             subscription.billing_provider = _normalize_bid(
                 order.payment_provider
@@ -1307,15 +1322,18 @@ def _upsert_paid_order_credit_bucket(
     bucket.source_type = resolve_bucket_source_type_for_category(
         grant_context.bucket_category
     )
-    bucket.source_bid = order.bill_order_bid
     bucket.priority = grant_context.priority
     bucket.original_credits = _quantize_credit_amount(
         _to_decimal(bucket.original_credits) + amount
     )
-    bucket.metadata_json = {
-        **(bucket.metadata_json if isinstance(bucket.metadata_json, dict) else {}),
-        **_build_bucket_metadata_from_order(order),
-    }
+    # An operator reservation shares the current bucket. The release worker
+    # attributes that bucket to the new order only when its period begins.
+    if not is_operator_plan_renewal(order):
+        bucket.source_bid = order.bill_order_bid
+        bucket.metadata_json = {
+            **(bucket.metadata_json if isinstance(bucket.metadata_json, dict) else {}),
+            **_build_bucket_metadata_from_order(order),
+        }
 
     reserve_grant = False
     if grant_context.bucket_category == CREDIT_BUCKET_CATEGORY_TOPUP:
@@ -2388,6 +2406,32 @@ def _sync_subscription_lifecycle_events(
         subscription.grace_period_end_at = None
         _cancel_subscription_renewal_events(subscription.subscription_bid)
         return
+
+    # A paid operator renewal needs one boundary transition and no provider
+    # charge. This also honors a non-renewing subscription's remaining days.
+    if scheduled_at is not None and is_self_managed_billing_provider(provider_name):
+        boundary_order = _load_subscription_renewal_order_by_cycle(
+            subscription.subscription_bid,
+            cycle_start_at=scheduled_at,
+            statuses=(BILLING_ORDER_STATUS_PAID,),
+        )
+        if is_operator_plan_renewal(boundary_order):
+            _cancel_subscription_renewal_events(
+                subscription.subscription_bid,
+                event_types=(
+                    BILLING_RENEWAL_EVENT_TYPE_RENEWAL,
+                    BILLING_RENEWAL_EVENT_TYPE_RETRY,
+                    BILLING_RENEWAL_EVENT_TYPE_CANCEL_EFFECTIVE,
+                    BILLING_RENEWAL_EVENT_TYPE_DOWNGRADE_EFFECTIVE,
+                ),
+            )
+            _upsert_subscription_renewal_event(
+                app,
+                subscription,
+                event_type=BILLING_RENEWAL_EVENT_TYPE_EXPIRE,
+                scheduled_at=scheduled_at,
+            )
+            return
 
     if subscription.status == BILLING_SUBSCRIPTION_STATUS_PAST_DUE:
         grace_period_end_at = (

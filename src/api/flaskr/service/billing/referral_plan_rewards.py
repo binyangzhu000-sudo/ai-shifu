@@ -189,7 +189,7 @@ def _load_primary_active_subscription(
 ) -> BillingSubscription | None:
     from .queries import load_primary_active_subscription
 
-    return load_primary_active_subscription(creator_bid, as_of=as_of)
+    return load_primary_active_subscription(creator_bid, as_of=as_of, for_update=True)
 
 
 def _calculate_self_managed_billing_cycle_end(
@@ -324,12 +324,15 @@ def _latest_referral_renewal_cycle_end_after(
             models.BillingOrder.status == consts.BILLING_ORDER_STATUS_PAID,
             models.BillingOrder.payment_provider == _MANUAL_PROVIDER_NAME,
         )
+        .with_for_update()
         .order_by(models.BillingOrder.id.asc())
         .all()
     )
+    from .plan_grant_schedule import is_operator_plan_renewal
+
     latest_cycle_end_at: datetime | None = None
     for order in rows:
-        if not _is_referral_reward_order(order):
+        if not (_is_referral_reward_order(order) or is_operator_plan_renewal(order)):
             continue
         metadata = order.metadata_json if isinstance(order.metadata_json, dict) else {}
         cycle_end_at = _extract_order_metadata_datetime(
