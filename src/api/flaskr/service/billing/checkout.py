@@ -102,6 +102,7 @@ from .payment_policy import (
     is_manual_payment_provider,
     manual_payments_are_compatible,
 )
+from .plan_grant_schedule import has_reserved_operator_plan
 from .preorders import (
     CHECKOUT_ACTION_PREORDER,
     CHECKOUT_ACTION_UPGRADE_IMMEDIATE,
@@ -119,6 +120,7 @@ from .preorders import (
 from .preorders import (
     resolve_plan_tier as _resolve_plan_tier,
 )
+from .primitives import coerce_datetime
 from .primitives import normalize_bid as _normalize_bid
 from .primitives import normalize_json_object as _normalize_json_object
 from .primitives import to_decimal as _to_decimal
@@ -380,6 +382,37 @@ def _is_billing_order_expired(
     if resolved_expires_at is None:
         return False
     return resolved_expires_at <= (now or now_utc())
+
+
+def has_pending_stripe_upgrade(subscription_bid: str, *, as_of: datetime) -> bool:
+    """Protect a payable upgrade while the operator holds the subscription lock."""
+    orders = (
+        BillingOrder.query.filter(
+            BillingOrder.deleted == 0,
+            BillingOrder.subscription_bid == subscription_bid,
+            BillingOrder.order_type == BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE,
+            BillingOrder.payment_provider == "stripe",
+            BillingOrder.status.in_(
+                (BILLING_ORDER_STATUS_PENDING, BILLING_ORDER_STATUS_TIMEOUT)
+            ),
+        )
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    for order in orders:
+        if order.status == BILLING_ORDER_STATUS_PENDING:
+            if not _is_billing_order_expired(order, now=as_of):
+                return True
+        elif order.failure_code != "timeout":
+            continue
+        # A local timeout does not close Stripe Checkout. A still-open session
+        # can settle via webhook and switch this subscription to Stripe.
+        session = _as_plain_dict(_as_plain_dict(order.metadata_json).get("checkout"))
+        expires_at = coerce_datetime(session.get("expires_at"))
+        if expires_at is not None and expires_at > as_of:
+            return True
+    return False
 
 
 def _mark_billing_order_invalidated(
@@ -712,6 +745,10 @@ def _prepare_subscription_checkout(
                     target_product=product,
                     active_preorder_order=paid_preorder_order,
                 )
+                if payment_provider == "stripe" and has_reserved_operator_plan(
+                    subscription.subscription_bid
+                ):
+                    raise_error("server.billing.stripeUpgradePendingGrant")
                 replaced_preorder_order = paid_preorder_order
                 subscription.metadata_json = _normalize_json_object(
                     {
@@ -1173,6 +1210,12 @@ def _load_reopen_targets(
     # of the reopen flow; a settled order must not be reopened.
     if int(order.status or 0) != BILLING_ORDER_STATUS_PENDING:
         raise_error("server.order.orderStatusError")
+    if (
+        order.payment_provider == "stripe"
+        and order.order_type == BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE
+        and has_reserved_operator_plan(order.subscription_bid)
+    ):
+        raise_error("server.billing.stripeUpgradePendingGrant")
     product = _load_billing_product_by_bid(product_bid)
     if product is None:
         raise_error("server.order.orderNotFound")
