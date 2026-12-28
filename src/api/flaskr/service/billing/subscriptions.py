@@ -76,6 +76,7 @@ from .plan_grant_schedule import is_operator_plan_renewal, reschedule_reserved_p
 from .preorders import (
     PREORDER_STATE_ABSORBED_BY_UPGRADE,
     PREORDER_STATE_PENDING_EFFECTIVE,
+    is_active_preorder_order,
 )
 from .preorders import (
     clear_subscription_preorder_metadata as _clear_subscription_preorder_metadata,
@@ -1627,6 +1628,41 @@ def _absorb_preorder_replaced_by_paid_upgrade(
     return True
 
 
+def align_preorder_cycle_to_boundary(
+    order: BillingOrder,
+    *,
+    boundary_at: datetime | None,
+) -> None:
+    """Use the actual subscription boundary at settlement and activation."""
+    if boundary_at is None or not _is_preorder_order(order):
+        return
+
+    product = _load_billing_product_by_bid(order.product_bid)
+    if product is None:
+        return
+    cycle_end_at = _calc_self_managed_cycle_end_after_boundary(
+        product,
+        cycle_boundary_at=boundary_at,
+    )
+    if cycle_end_at is None:
+        return
+
+    metadata = (
+        dict(order.metadata_json) if isinstance(order.metadata_json, dict) else {}
+    )
+    metadata.update(
+        {
+            "renewal_cycle_start_at": boundary_at.isoformat(),
+            "renewal_cycle_end_at": cycle_end_at.isoformat(),
+            "preorder_effective_at": boundary_at.isoformat(),
+            "preorder_effective_at_source": "cycle_boundary",
+        }
+    )
+    order.metadata_json = metadata
+    order.updated_at = now_utc()
+    db.session.add(order)
+
+
 def _grant_paid_order_credits(app: Flask, order: BillingOrder) -> bool:
     grant_context = _resolve_credit_grant_context(order)
     if grant_context is None:
@@ -1635,7 +1671,6 @@ def _grant_paid_order_credits(app: Flask, order: BillingOrder) -> bool:
     product = _load_billing_product_by_bid(order.product_bid)
     if product is None:
         return False
-    _ensure_manual_renewal_applied_cycle(order, product)
 
     amount = _quantize_credit_amount(product.credit_amount)
     if amount <= 0:
@@ -1653,6 +1688,22 @@ def _grant_paid_order_credits(app: Flask, order: BillingOrder) -> bool:
             .with_for_update()
             .first()
         )
+    # A checkout may predate an immediate replacement. Align its renewal
+    # window under the subscription lock, before computing any grant dates.
+    if (
+        subscription is not None
+        and is_active_preorder_order(order)
+        and subscription.current_period_end_at is not None
+        and subscription.current_period_end_at > now_utc()
+        and _extract_order_metadata_datetime(
+            order.metadata_json, "renewal_cycle_start_at"
+        )
+        != subscription.current_period_end_at
+    ):
+        align_preorder_cycle_to_boundary(
+            order, boundary_at=subscription.current_period_end_at
+        )
+    _ensure_manual_renewal_applied_cycle(order, product)
     if subscription is not None and subscription.current_period_start_at is not None:
         effective_from = _resolve_credit_bucket_effective_from(
             order=order,

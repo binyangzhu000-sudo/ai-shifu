@@ -55,9 +55,6 @@ from .preorders import (
 )
 from .primitives import normalize_bid as _normalize_bid
 from .queries import (
-    calculate_self_managed_billing_cycle_end_after_boundary as _calculate_self_managed_billing_cycle_end_after_boundary,
-)
-from .queries import (
     extract_resolved_order_cycle_start_at as _extract_resolved_order_cycle_start_at,
 )
 from .renewal_event_transitions import (
@@ -83,13 +80,13 @@ from .subscriptions import (
     activate_subscription_for_paid_order as _activate_subscription_for_paid_order,
 )
 from .subscriptions import (
+    align_preorder_cycle_to_boundary as _align_preorder_cycle_to_boundary,
+)
+from .subscriptions import (
     ensure_subscription_renewal_order,
 )
 from .subscriptions import (
     is_paid_referral_invitation_renewal as _is_paid_referral_invitation_renewal,
-)
-from .subscriptions import (
-    load_billing_product_by_bid as _load_billing_product_by_bid,
 )
 from .subscriptions import (
     load_latest_subscription_renewal_order as _load_latest_subscription_renewal_order,
@@ -785,40 +782,6 @@ def _load_primary_paid_renewal_order_for_cycle(
         )
     )
     return cycle_orders[0]
-
-
-def _align_preorder_cycle_to_boundary(
-    order: BillingOrder,
-    *,
-    boundary_at: datetime | None,
-) -> None:
-    if boundary_at is None or not _is_preorder_order(order):
-        return
-
-    product = _load_billing_product_by_bid(order.product_bid)
-    if product is None:
-        return
-    cycle_end_at = _calculate_self_managed_billing_cycle_end_after_boundary(
-        product,
-        cycle_boundary_at=boundary_at,
-    )
-    if cycle_end_at is None:
-        return
-
-    metadata = (
-        dict(order.metadata_json) if isinstance(order.metadata_json, dict) else {}
-    )
-    metadata.update(
-        {
-            "renewal_cycle_start_at": boundary_at.isoformat(),
-            "renewal_cycle_end_at": cycle_end_at.isoformat(),
-            "preorder_effective_at": boundary_at.isoformat(),
-            "preorder_effective_at_source": "cycle_boundary",
-        }
-    )
-    order.metadata_json = metadata
-    order.updated_at = now_utc()
-    db.session.add(order)
 
 
 def _execute_subscription_renewal(
