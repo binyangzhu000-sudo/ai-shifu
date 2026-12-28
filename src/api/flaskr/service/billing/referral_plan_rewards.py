@@ -376,12 +376,28 @@ def _resolve_order_shape(
     product: object,
     now: datetime,
 ) -> tuple[object, int, datetime, datetime, dict[str, object]]:
+    from .plan_grant_schedule import (
+        load_overdue_plan_subscription,
+        next_plan_grant_start,
+    )
+
     consts = _billing_consts()
     models = _billing_models()
     active_subscription = _load_primary_active_subscription(
         request.inviter_user_bid,
         as_of=now,
     )
+    due_queue_end = None
+    if active_subscription is None:
+        # Invitations are delivered automatically. A delayed expiry worker
+        # must not cause a second subscription or discard the earned reward.
+        active_subscription = load_overdue_plan_subscription(
+            request.inviter_user_bid, as_of=now
+        )
+        if active_subscription is not None:
+            due_queue_end = next_plan_grant_start(active_subscription, for_update=True)
+            if due_queue_end is None or due_queue_end <= now:
+                raise_error("server.billing.manualPlanGrantBusy")
     metadata: dict[str, Any] = {
         "checkout_type": _CHECKOUT_TYPE,
         "referral_invitation_reward": True,
@@ -429,7 +445,7 @@ def _resolve_order_shape(
     current_product_bid = _normalize_bid(active_subscription.product_bid)
     current_product = _load_product_by_bid(current_product_bid)
 
-    cycle_start_at = _resolve_referral_renewal_cycle_start_at(
+    cycle_start_at = due_queue_end or _resolve_referral_renewal_cycle_start_at(
         active_subscription=active_subscription,
         now=now,
     )
