@@ -42,6 +42,7 @@ from flaskr.service.order.raw_snapshots import (
     upsert_billing_stripe_snapshot,
     upsert_native_snapshot,
 )
+from flaskr.service.user.models import UserInfo
 from flaskr.service.user.repository import load_user_aggregate
 from flaskr.util.datetime import now_utc, to_utc_iso
 from flaskr.util.uuid import generate_id
@@ -385,12 +386,14 @@ def _is_billing_order_expired(
 
 
 def _stripe_upgrade_sessions(
-    subscription_bid: str, *, as_of: datetime, for_update: bool
+    creator_bid: str, *, as_of: datetime, for_update: bool
 ) -> set[str] | None:
     """Return stale session IDs, or None while a checkout is still live."""
+    # An upgrade can still be paid after its original period ends. A late
+    # payment can reactivate that subscription even after a new plan starts.
     query = BillingOrder.query.filter(
         BillingOrder.deleted == 0,
-        BillingOrder.subscription_bid == subscription_bid,
+        BillingOrder.creator_bid == creator_bid,
         BillingOrder.order_type == BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE,
         BillingOrder.payment_provider == "stripe",
         BillingOrder.status.in_(
@@ -423,12 +426,8 @@ def confirmed_expired_upgrade_sessions(app: Flask, creator_bid: str) -> set[str]
         # The final locked check will reject any unverified session.
         return set()
     with unit_of_work():
-        now = now_utc()
-        subscription = _load_primary_active_subscription(creator_bid, as_of=now)
-        if subscription is None or subscription.billing_provider == "stripe":
-            return set()
         session_ids = _stripe_upgrade_sessions(
-            subscription.subscription_bid, as_of=now, for_update=False
+            creator_bid, as_of=now_utc(), for_update=False
         )
 
     confirmed: set[str] = set()
@@ -453,10 +452,10 @@ def confirmed_expired_upgrade_sessions(app: Flask, creator_bid: str) -> set[str]
 
 
 def has_pending_stripe_upgrade(
-    subscription_bid: str, *, as_of: datetime, confirmed_expired: set[str]
+    creator_bid: str, *, as_of: datetime, confirmed_expired: set[str]
 ) -> bool:
     """Recheck ownership of every unresolved upgrade under the grant lock."""
-    sessions = _stripe_upgrade_sessions(subscription_bid, as_of=as_of, for_update=True)
+    sessions = _stripe_upgrade_sessions(creator_bid, as_of=as_of, for_update=True)
     return sessions is None or not sessions.issubset(confirmed_expired)
 
 
@@ -506,6 +505,17 @@ def _expire_pending_billing_order_if_due(
         invalidated_at=now,
     )
     return True
+
+
+def lock_subscription_checkout_account(creator_bid: str) -> bool:
+    """Lock the account shared by plan grants and Stripe upgrade sessions."""
+    account = (
+        db.session.query(UserInfo.id)
+        .filter(UserInfo.user_bid == creator_bid, UserInfo.deleted == 0)
+        .with_for_update()
+        .first()
+    )
+    return account is not None
 
 
 def subscription_checkout_lock_key(app: Flask, creator_bid: str) -> str:
@@ -1270,6 +1280,9 @@ def _stripe_upgrade_grant_error(order: BillingOrder) -> str | None:
         or order.order_type != BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE
     ):
         return None
+    # Serialize with a grant even if it starts a different subscription
+    # while the provider is creating the session.
+    lock_subscription_checkout_account(order.creator_bid)
     subscription = _load_subscription_by_bid(order.subscription_bid)
     if subscription is not None:
         _lock_subscription_for_checkout(subscription)
@@ -1277,19 +1290,19 @@ def _stripe_upgrade_grant_error(order: BillingOrder) -> str | None:
         return "server.billing.stripeUpgradePendingGrant"
 
     # Immediate grants leave no reservation and can even keep the same
-    # product. Compare orders under the subscription lock so only checkouts
+    # product. Compare orders under the account lock so only checkouts
     # prepared before the intervening grant are superseded.
     newer_grants = (
         db.session.query(BillingOrder.metadata_json)
         .filter(
             BillingOrder.deleted == 0,
             BillingOrder.creator_bid == order.creator_bid,
-            BillingOrder.subscription_bid == order.subscription_bid,
             BillingOrder.id > order.id,
             BillingOrder.payment_provider == "manual",
             BillingOrder.status == BILLING_ORDER_STATUS_PAID,
             BillingOrder.order_type.in_(
                 (
+                    BILLING_ORDER_TYPE_SUBSCRIPTION_START,
                     BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE,
                     BILLING_ORDER_TYPE_SUBSCRIPTION_RENEWAL,
                 )
