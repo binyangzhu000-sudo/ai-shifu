@@ -1251,16 +1251,46 @@ def _load_billing_order_by_bid(bill_order_bid: str) -> BillingOrder | None:
     )
 
 
-def _stripe_upgrade_conflicts_with_grant(order: BillingOrder) -> bool:
+def _stripe_upgrade_grant_error(order: BillingOrder) -> str | None:
     if (
         order.payment_provider != "stripe"
         or order.order_type != BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE
     ):
-        return False
+        return None
     subscription = _load_subscription_by_bid(order.subscription_bid)
     if subscription is not None:
         _lock_subscription_for_checkout(subscription)
-    return has_reserved_operator_plan(order.subscription_bid)
+    if has_reserved_operator_plan(order.subscription_bid):
+        return "server.billing.stripeUpgradePendingGrant"
+
+    # Immediate grants leave no reservation and can even keep the same
+    # product. Compare orders under the subscription lock so only checkouts
+    # prepared before the intervening grant are superseded.
+    newer_grants = (
+        db.session.query(BillingOrder.metadata_json)
+        .filter(
+            BillingOrder.deleted == 0,
+            BillingOrder.creator_bid == order.creator_bid,
+            BillingOrder.subscription_bid == order.subscription_bid,
+            BillingOrder.id > order.id,
+            BillingOrder.payment_provider == "manual",
+            BillingOrder.status == BILLING_ORDER_STATUS_PAID,
+            BillingOrder.order_type.in_(
+                (
+                    BILLING_ORDER_TYPE_SUBSCRIPTION_UPGRADE,
+                    BILLING_ORDER_TYPE_SUBSCRIPTION_RENEWAL,
+                )
+            ),
+        )
+        .with_for_update()
+        .all()
+    )
+    if any(
+        _as_plain_dict(metadata).get("admin_manual_plan_grant") is True
+        for (metadata,) in newer_grants
+    ):
+        return "server.order.orderPayExpired"
+    return None
 
 
 def _load_reopen_targets(
@@ -1273,8 +1303,9 @@ def _load_reopen_targets(
     # of the reopen flow; a settled order must not be reopened.
     if int(order.status or 0) != BILLING_ORDER_STATUS_PENDING:
         raise_error("server.order.orderStatusError")
-    if _stripe_upgrade_conflicts_with_grant(order):
-        raise_error("server.billing.stripeUpgradePendingGrant")
+    grant_error = _stripe_upgrade_grant_error(order)
+    if grant_error:
+        raise_error(grant_error)
     product = _load_billing_product_by_bid(product_bid)
     if product is None:
         raise_error("server.order.orderNotFound")
@@ -2591,14 +2622,11 @@ def _run_provider_checkout(
             raise_error("server.order.orderNotFound")
         # The account lock can expire during provider I/O. Recheck under
         # the grant's database lock before exposing a payable Stripe URL.
-        conflicts_with_grant = _stripe_upgrade_conflicts_with_grant(order)
-        if (
-            not conflicts_with_grant
-            and int(order.status or 0) == BILLING_ORDER_STATUS_PENDING
-        ):
+        grant_error = _stripe_upgrade_grant_error(order)
+        if not grant_error and int(order.status or 0) == BILLING_ORDER_STATUS_PENDING:
             return _persist_provider_checkout(order, result, request)
 
-        # A callback or a conflicting reservation won the race.
+        # A callback or a conflicting grant won the race.
         # Keep the raw snapshot so the new charge stays reconcilable, but
         # never point a settled order at it. The snapshot is written here and
         # committed by this block; the error is raised only afterwards, so it
@@ -2615,13 +2643,13 @@ def _run_provider_checkout(
         )
         settled_status = int(order.status or 0)
 
-    if conflicts_with_grant:
+    if grant_error:
         _reconcile_stored_stripe_checkout_before_replacement(
             app,
             bill_order_bid=request.bill_order_bid,
             checkout_session_id=result.checkout_session_id or result.provider_reference,
         )
-        raise_error("server.billing.stripeUpgradePendingGrant")
+        raise_error(grant_error)
 
     app.logger.warning(
         "Billing order %s left status %s while its %s charge %s was being "
